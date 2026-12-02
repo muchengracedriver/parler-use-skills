@@ -51,3 +51,11 @@ test('MCP forwarding keeps stdout as valid JSON-RPC and needs no credentials to 
   const response = JSON.parse(result.stdout);
   assert.equal(response.result.tools[0].name, 'parler_usage');
 });
+
+test('image-edit command forwards to the Python CLI', () => {
+  const result = run(['image-edit', '--help']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /--image/);
+  assert.match(result.stdout, /--mask/);
+  assert.match(result.stdout, /--dry-run/);
+});

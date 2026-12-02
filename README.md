@@ -130,6 +130,10 @@ python3 skills/parler-use/scripts/parler.py usage accountStatus --error-page-siz
 python3 skills/parler-use/scripts/parler.py usage membership
 ```
 
+## 图改图与照片修复
+
+已有图片可通过 ParlerTech 的 Image Edit API 编辑，支持多张参考图、可选蒙版、修色提亮和换背景。使用已配置的本人 API Key，从当前模型列表选择支持编辑的模型。命令参数及人像保真说明见 [图片编辑](skills/parler-use/references/image-edit.md)。
+
 ## 开发验证
 
 ```bash

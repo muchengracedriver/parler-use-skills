@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { version } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-const commands = new Set(['configure', 'usage', 'models', 'image-config', 'mcp', 'run']);
+const commands = new Set(['configure', 'usage', 'models', 'image-config', 'image-edit', 'mcp', 'run']);
 const help = `parler-use-skills ${version}
 
 Usage:
@@ -15,6 +15,7 @@ Usage:
   npx parler-use-skills usage <5h|7d|accountStatus|membership|payments|keys|tokens|logs|all>
   npx parler-use-skills models
   npx parler-use-skills image-config
+  npx parler-use-skills image-edit --image <file> --model <id> --prompt <text> --out <file>
   npx parler-use-skills mcp
   npx parler-use-skills run <codex|claude|opencode|aider> -- <arguments>
 
