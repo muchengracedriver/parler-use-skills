@@ -1,6 +1,6 @@
 ---
 name: parler-use
-description: 配置 Codex、Claude Code、OpenCode、Aider 等 AI harness 使用 ParlerTech API，在 Codex Desktop 和 Codex CLI 中安装 custom-imagegen 和本地查询接口。用户自然语言询问自己的 5h/7d 用量、剩余额度、重置时间、会员到期、支付、API Key 状态、Token、缓存、费用或请求错误时，通过此 skill 查询实时数据。
+description: 配置 Codex、Claude Code、OpenCode、Aider 等 AI harness 使用 ParlerTech API，在 Codex Desktop 和 Codex CLI 中安装 custom-imagegen 和本地查询接口。通过 ParlerTech Image Edit API 编辑、修复、调色、更换背景或合成用户提供的图片。用户自然语言询问自己的 5h/7d 用量、剩余额度、重置时间、会员到期、支付、API Key 状态、Token、缓存、费用或请求错误时，通过此 skill 查询实时数据。
 ---
 
 # ParlerTech 使用助手
@@ -71,3 +71,9 @@ python3 <skill-dir>/scripts/parler.py image-config
 ```
 
 生图时加载已安装的 `custom-imagegen/SKILL.md`，按其模型发现、选择和生成流程执行。本 skill 的安装、用量查询和配置检查不会自动生成图片或消费推理额度。
+
+## 图改图与照片修复
+
+用户提供待编辑图片时，按 [image-edit.md](references/image-edit.md) 使用 `parler.py image-edit`。先核对输入、目标效果及当前账户可用模型。用户已指定模型时核对该 ID；模型列表无法证明编辑接口可用。多张参考图按提示词标明用途。
+
+写实人像默认尽量保留原脸型、五官、表情、动作及构图。即使提供蒙版，生成式编辑也可能改变保护区。严格保脸任务需说明此限制，并在出图后对照原照。允许的编辑范围由用户要求决定。
