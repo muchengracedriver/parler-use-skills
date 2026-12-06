@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """ParlerTech usage CLI and local stdio MCP server. Python 3.10+, stdlib only."""
 import argparse
+import base64
+import binascii
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import getpass
@@ -13,6 +15,8 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 USAGE_URL = "https://parlertech.com/site-api/usage"
@@ -106,23 +110,36 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ParlerError("服务发生重定向；为保护凭据，本次请求已停止。")
 
 
-def request_json(url, payload=None, api_key=None):
+def request_json(url, payload=None, api_key=None, *, multipart=None, timeout=60):
     headers = {"Accept": "application/json", "User-Agent": "parler-use-skills/1.0"}
     body = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         body = json.dumps(payload).encode()
+    if multipart is not None:
+        body, headers["Content-Type"] = multipart
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
     request = urllib.request.Request(url, data=body, headers=headers)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
-            data = json.load(response)
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            if multipart is None:
+                data = json.load(response)
+            else:
+                data = json.loads(read_image_response(response))
     except urllib.error.HTTPError as exc:
         hints = {400: "参数无效", 401: "邮箱/密码或 API Key 不正确", 403: "无权限", 429: "请求过多，请稍后重试"}
-        raise ParlerError(f"ParlerTech HTTP {exc.code}：{hints.get(exc.code, '服务暂不可用')}。") from None
+        message = f"ParlerTech HTTP {exc.code}：{hints.get(exc.code, '服务暂不可用')}。"
+        if multipart is not None and exc.code >= 500:
+            message += "编辑请求可能已被处理，请先核对结果和用量。"
+        raise ParlerError(message) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ParlerError("无法连接 ParlerTech，请检查网络后重试。") from exc
+        message = "无法连接 ParlerTech，请检查网络。"
+        if multipart is not None:
+            message += "编辑请求可能已被处理，请先核对结果和用量。"
+        else:
+            message += "请重试。"
+        raise ParlerError(message) from exc
     except ValueError as exc:
         raise ParlerError("服务未返回有效 JSON。") from exc
     if not isinstance(data, dict):
@@ -292,6 +309,143 @@ def require_key():
     return key
 
 
+MAX_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_IMAGE_RESPONSE = 100 * 1024 * 1024
+IMAGE_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
+
+
+def image_type(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    raise ParlerError("图片必须为 PNG、JPEG 或 WebP 格式。")
+
+
+def read_image_input(path, mask=False):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ParlerError("单个图片文件不能超过 50 MiB。")
+    kind = image_type(data)
+    if mask and (kind != "png" or len(data) < 26 or data[25] not in (4, 6)):
+        raise ParlerError("蒙版必须为带 alpha 通道的 PNG。")
+    return kind, data
+
+
+def read_image_response(response):
+    data = response.read(MAX_IMAGE_RESPONSE + 1)
+    if len(data) > MAX_IMAGE_RESPONSE:
+        raise ParlerError("图片响应超过 100 MiB。")
+    return data
+
+
+def image_edit_multipart(fields, images, mask):
+    boundary = "parler-image-" + uuid4().hex
+    parts = []
+    for name, value in fields.items():
+        header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+        parts.extend((header.encode(), str(value).encode("utf-8"), b"\r\n"))
+
+    field = "image" if len(images) == 1 else "image[]"
+    attachments = [(field, path, False) for path in images]
+    if mask is not None:
+        attachments.append(("mask", mask, True))
+
+    total = 0
+    for index, (name, path, is_mask) in enumerate(attachments, 1):
+        kind, data = read_image_input(path, mask=is_mask)
+        total += len(data)
+        if total > MAX_IMAGE_RESPONSE:
+            raise ParlerError("图片输入总大小不能超过 100 MiB。")
+        header = (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; '
+                  f'filename="input-{index}.{kind}"\r\nContent-Type: {IMAGE_TYPES[kind]}\r\n\r\n')
+        parts.extend((header.encode(), data, b"\r\n"))
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def decode_edited_image(result, timeout):
+    entries = result.get("data")
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        raise ParlerError("服务未返回一张有效图片。")
+    item = entries[0]
+    if item.get("b64_json"):
+        try:
+            return base64.b64decode(item["b64_json"], validate=True)
+        except (binascii.Error, TypeError, ValueError):
+            raise ParlerError("服务返回的图片编码无效。") from None
+
+    url = item.get("url")
+    if not isinstance(url, str):
+        raise ParlerError("服务未返回图片数据或下载地址。")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ParlerError("服务返回了无效的 HTTPS 图片下载地址。")
+    request = urllib.request.Request(url)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            return read_image_response(response)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ParlerError("图片下载失败；请先核对编辑结果和用量。") from None
+
+
+def save_edited_image(path, data, force):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".parler-image-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        if force:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def edit_image(args):
+    prompt = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else args.prompt
+    if not prompt.strip() or not args.model.strip() or args.timeout < 1:
+        raise ParlerError("请提供非空提示词、明确的模型 ID 和正数超时时间。")
+    sources = [*args.image, args.mask, args.prompt_file]
+    allowed_suffixes = {"png": {".png"}, "jpeg": {".jpg", ".jpeg"}, "webp": {".webp"}}
+    if args.out.suffix.lower() not in allowed_suffixes[args.output_format]:
+        raise ParlerError("输出文件扩展名必须与 --output-format 一致。")
+    if args.out.resolve() in {path.resolve() for path in sources if path is not None}:
+        raise ParlerError("输出文件不能覆盖输入文件。")
+    if args.out.exists() and not args.force:
+        raise ParlerError("输出文件已存在，请使用新文件名。")
+
+    fields = {"model": args.model, "prompt": prompt.strip(), "size": args.size,
+              "quality": args.quality, "output_format": args.output_format, "n": 1}
+    multipart = image_edit_multipart(fields, args.image, args.mask)
+    if args.dry_run:
+        print(json.dumps({"endpoint": "/v1/images/edits", "model": args.model,
+                          "size": args.size, "quality": args.quality,
+                          "image_count": len(args.image), "has_mask": args.mask is not None,
+                          "output_format": args.output_format}, ensure_ascii=False))
+        return
+
+    key = require_key()
+    catalog = request_json(API_URL + "/v1/models", api_key=key)
+    entries = catalog.get("data")
+    if not isinstance(entries, list) or not any(
+            isinstance(item, dict) and item.get("id") == args.model for item in entries):
+        raise ParlerError("模型不在当前账户的模型列表中，请运行 models 后重新选择。")
+
+    result = request_json(API_URL + "/v1/images/edits", api_key=key,
+                          multipart=multipart, timeout=args.timeout)
+    data = decode_edited_image(result, args.timeout)
+    if image_type(data) != args.output_format:
+        raise ParlerError("服务返回的图片格式与请求不一致。")
+    save_edited_image(args.out, data, args.force)
+    print(args.out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -300,6 +454,20 @@ def main():
     sub.add_parser("models", help="使用 API Key 查询当前可用模型")
     image = sub.add_parser("image-config", help="为已安装的 custom-imagegen 导入 ParlerTech API Key")
     image.add_argument("--skills-dir", type=Path, default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "skills")
+    edit = sub.add_parser("image-edit", help="通过 ParlerTech Image Edit API 编辑已有图片")
+    edit.add_argument("--image", action="append", required=True, type=Path)
+    edit.add_argument("--mask", type=Path)
+    prompt = edit.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt")
+    prompt.add_argument("--prompt-file", type=Path)
+    edit.add_argument("--model", required=True)
+    edit.add_argument("--size", default="1024x1024")
+    edit.add_argument("--quality", choices=("auto", "low", "medium", "high"), default="high")
+    edit.add_argument("--output-format", choices=tuple(IMAGE_TYPES), default="png")
+    edit.add_argument("--out", required=True, type=Path)
+    edit.add_argument("--timeout", type=int, default=300)
+    edit.add_argument("--force", action="store_true")
+    edit.add_argument("--dry-run", action="store_true")
     usage = sub.add_parser("usage", help="查询自己的用量")
     usage.add_argument("query", choices=QUERIES, nargs="?", default="all")
     for name in PROPERTIES:
@@ -319,6 +487,8 @@ def main():
         elif args.command == "models":
             data = request_json(API_URL + "/v1/models", api_key=require_key())
             print(json.dumps({"models": [item["id"] for item in data.get("data", []) if isinstance(item, dict) and "id" in item]}, indent=2))
+        elif args.command == "image-edit":
+            edit_image(args)
         elif args.command == "image-config":
             script = args.skills_dir.expanduser() / "custom-imagegen/scripts/image_gen.py"
             if not script.is_file():
